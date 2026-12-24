@@ -1,5 +1,7 @@
 # Ascend A3 上 Compressor 的批次一致性方案
 
+**[图解与源码详解](DESIGN.md)**　跟踪输出通道 64，查看两种分核下的 K 块顺序、FP32 舍入示例和 A3 对照实验。
+
 同一条请求单独推理和加入大批次推理时，即使输入、权重和初始缓存完全相同，Compressor 也可能写出不同的 FP32 状态。方案 B 复用 CANN 确定性等级 3，让投影计算始终从 K 维的第一个分块开始累加。其他等级保留原有的错峰访存策略。
 
 本文对应 [PR #27908](https://github.com/vllm-project/vllm-ascend/pull/27908) 的 [实现版本 629a4699](https://github.com/wslong36/vllm-ascend/tree/629a4699f6ba0093ef57673ddd9d2064e5380c25)。本分支仅提供设计说明。算子的输入、输出及压缩公式见 [Compressor 算子说明](../README.md)。
