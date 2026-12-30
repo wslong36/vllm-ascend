@@ -2,61 +2,187 @@
 
 对应 PR [#29148](https://github.com/vllm-project/vllm-ascend/pull/29148)。
 
-## 背景
+## 1. `op_host` 的职责
 
-HC Pre 的矩阵乘分为多个 K 分块。每个分块先产生部分结果，后续 kernel 再把这些部分结果归约。浮点加法不满足结合律，因此 K 分块数量或边界变化时，归约结果可能出现细微差异。
+`op_host` 不执行算子计算，它负责根据输入形状、硬件资源和确定性等级生成 tiling 参数。后面的 AIC、AIV kernel 都按照这些参数执行。
 
-原来的 `CalcOpTiling()` 会根据 batch 大小和 AIC 核数动态计算 M、K 分块。相同的行放在不同 batch 中运行时，K 分块可能不同，最终归约顺序也会变化。
+整体流程在 `DoOpTiling()` 中：
 
-## 确定性开关
+```cpp
+GetPlatformInfo()
+GetShapeAttrsInfoInner()
+CalcOpTiling()
+GetWorkspaceSize()
+PostTiling()
+```
 
-文件 `csrc/moe/hc_pre/op_host/hc_pre_tiling.cpp` 在 `GetAttr()` 中读取 CANN deterministic level。
+PR3B 主要改变了这条流程中的确定性分支。
+
+## 2. 增加等级 3 的开关
+
+文件 `csrc/moe/hc_pre/op_host/hc_pre_tiling.cpp` 增加：
+
+```cpp
+constexpr int64_t BATCH_CONSISTENCY_LEVEL = 3;
+```
+
+在 `GetAttr()` 中：
 
 ```cpp
 batchInvariant_ = context_->GetDeterministicLevel() == BATCH_CONSISTENCY_LEVEL;
 ```
 
-其中 `BATCH_CONSISTENCY_LEVEL` 为 3。该状态保存在 `HcPreTiling` 对象中，后续 tiling、workspace 和 tiling key 逻辑都会使用它。
-
-等级 0、1、2 继续使用原有路径。等级 3 使用固定分块路径。
-
-## 固定 K 分块
-
-等级 3 在 `CalcOpTiling()` 中固定 K 分区数量。
+类成员在头文件中增加：
 
 ```cpp
-singleCoreM = bs_ <= INVARIANT_SMALL_BATCH_LIMIT
-    ? AscendC::BLOCK_CUBE
-    : INVARIANT_LARGE_TILE_ROWS;
-mDimNum = CeilDiv(bs_, singleCoreM);
-kDimNum = INVARIANT_K_PARTITIONS;
+bool batchInvariant_ = false;
 ```
 
-`INVARIANT_K_PARTITIONS` 的值为 6。M 方向仍然根据 batch 大小分配独立行，K 方向始终拆成相同数量的分区。
+这样同一个算子可以根据 deterministic level 选择不同路径。
+
+- 等级 0、1、2 继续走原有 tiling 和 kernel
+- 等级 3 走固定分块和固定归约顺序路径
+
+调用方不需要新增参数，直接复用 CANN 的 deterministic level。
+
+## 3. 原来的问题在 `CalcOpTiling()`
+
+原代码会根据 batch 大小和 AIC 核数动态计算 M、K 分块：
+
+```cpp
+mDimNum = std::min(aicCoreNum_, CeilDiv(bs_, M_L1_MAX_SIZE));
+kDimNum = aicCoreNum_ / mDimNum;
+```
+
+因此 `bs` 变化时，`mDimNum` 和 `kDimNum` 可能变化。
+
+假设：
+
+```text
+K = hc_mult * d
+```
+
+K 方向被拆成多个分块后，每个分块先计算部分结果，之后再进行归约：
+
+```text
+partial_0 + partial_1 + partial_2 + ...
+```
+
+浮点加法不满足结合律：
+
+```text
+(a + b) + c != a + (b + c)
+```
+
+所以 batch 形状变化后，如果 K 分块数量或分块边界变化，最终归约顺序也会变化。即使输入中的某一行完全相同，也可能得到不同结果。
+
+## 4. 等级 3 固定 K 分块
+
+等级 3 进入新的分支：
+
+```cpp
+if (batchInvariant_) {
+    singleCoreM = bs_ <= INVARIANT_SMALL_BATCH_LIMIT
+        ? AscendC::BLOCK_CUBE
+        : INVARIANT_LARGE_TILE_ROWS;
+
+    mDimNum = CeilDiv(bs_, singleCoreM);
+    kDimNum = INVARIANT_K_PARTITIONS;
+}
+```
+
+关键点是：
+
+```cpp
+constexpr uint64_t INVARIANT_K_PARTITIONS = 6;
+```
+
+等级 3 下，K 方向固定拆成 6 个分区。
+
+随后统一计算：
 
 ```cpp
 uint64_t splitKSize =
     RoundUp(CeilDiv(kSize, kDimNum), K_MULIT_CORE_SPLIT_BASE_SIZE);
 ```
 
-随后将分块信息写入 tiling data。这样 batch 变化时，K 分区数量和分区边界保持稳定，为 kernel 使用固定归约树提供基础。
+然后写入 tiling：
 
-## pre/post 行 tile
+```cpp
+tilingData_.set_cubeBlockDimM(mDimNum);
+tilingData_.set_cubeBlockDimK(CeilDiv(kSize, splitKSize));
+tilingData_.set_multCoreSplitKSize(splitKSize);
+```
 
-在 `CalcMKSplitCoreMembasePart2Tiling()` 中，等级 3 的 pre/post 行 tile 上限从 4 放宽到 16。
+这样 batch 变化时：
+
+- M 方向可以根据 batch 数量变化
+- K 分区数量保持固定
+- 每个 K 分区的边界保持规则一致
+- 后续 kernel 可以使用固定的归约树
+
+这一步解决的是 host 侧的 K 分块不稳定问题。
+
+## 5. 为什么小 batch 和大 batch 使用不同的 M tile
+
+代码中：
+
+```cpp
+constexpr int64_t INVARIANT_SMALL_BATCH_LIMIT = 128;
+constexpr uint64_t INVARIANT_LARGE_TILE_ROWS = 128;
+```
+
+等级 3 下：
+
+```cpp
+singleCoreM = bs_ <= 128
+    ? AscendC::BLOCK_CUBE
+    : 128;
+```
+
+原因如下：
+
+- 小 batch 如果仍然使用 128 行 tile，容易产生大量空行或尾块
+- 大 batch 使用 128 行 tile，可以保持 M 方向分块规律
+- K 归约顺序固定后，M 方向只承担独立行的分配，不参与跨行归约
+
+因此这里允许 M 分块随 batch 变化，同时固定 K 归约结构。
+
+## 6. `prePostRowFactor` 为什么从 4 放宽到 16
+
+在 `CalcMKSplitCoreMembasePart2Tiling()` 中：
 
 ```cpp
 const int64_t maxRows = batchInvariant_ ? 16 : 4;
 prePostRowFactor = std::min(prePostRowFactor, maxRows);
 ```
 
-等级 3 kernel 按批量行处理 pre/post 阶段，因此 host 侧需要生成匹配的行 tile。这个参数影响 AIV 的行处理方式和 UB 使用量。
+`prePostRowFactor` 表示一次在 AIV 上处理多少行的 pre/post 阶段。
 
-## AIV 工作量估计
+等级 3 路径使用批量化的 pre/post 处理，因此允许一次处理更多行。这个设置主要影响：
 
-`CalcVectorCoreNum()` 根据 pre/post 和 Sinkhorn 的估算工作量决定 AIV 核如何分配。
+- UB 中的行 tile 大小
+- pre/post 循环次数
+- AIV 工作分配
+- workspace 使用方式
 
-等级 3 使用独立的 pre/post 行工作量系数。
+它本身不决定最终归约顺序，但必须和等级 3 kernel 的行批处理方式匹配。
+
+## 7. `CalcVectorCoreNum()` 的工作量估计
+
+原来 pre/post 的每行工作量使用：
+
+```cpp
+PRE_POST_ROW_WORK_SCALE = 3;
+```
+
+等级 3 使用：
+
+```cpp
+INVARIANT_PRE_POST_ROW_WORK_SCALE = 5;
+```
+
+代码：
 
 ```cpp
 const uint64_t rowWorkScale =
@@ -64,11 +190,25 @@ const uint64_t rowWorkScale =
                     : PRE_POST_ROW_WORK_SCALE;
 ```
 
-等级 3 一次处理更多行，因此需要使用匹配的工作量估计，避免 pre/post 和 Sinkhorn 两个阶段的负载分配失衡。
+这个值用于估计 pre/post 和 Sinkhorn 两个阶段的工作量，然后决定 AIV 核如何分配：
 
-## workspace 对齐
+```cpp
+prePostCoreNum_
+sinkhornCoreNum_
+```
 
-等级 3 的 workspace 使用与 kernel compact layout 匹配的对齐方式。
+等级 3 一次处理更多行，pre/post 阶段的实际工作量模型发生变化，因此需要使用不同的估计系数。它用于保持两个阶段的负载平衡，属于等级 3 tiling 的配套调整。
+
+## 8. workspace 对齐必须和 kernel 保持一致
+
+原代码：
+
+```cpp
+uint64_t mmLastAxisSize =
+    RoundUp(tilingData_.get_hcMix(), 128);
+```
+
+等级 3 改成：
 
 ```cpp
 uint64_t mmLastAxisSize =
@@ -76,33 +216,64 @@ uint64_t mmLastAxisSize =
             batchInvariant_ ? AscendC::BLOCK_CUBE : 128);
 ```
 
-`mmLastAxisSize` 同时参与 workspace 大小和 kernel 的 stride 计算。host 与 kernel 使用相同的对齐方式，才能保证 partial matmul 结果的地址一致。
+`workspaceSize2` 的布局依赖 `mmLastAxisSize`：
 
-## tiling key
+```cpp
+workspaceSize2 = RoundUp(
+    cubeBlockDimK * bs * mmLastAxisSize * sizeof(float),
+    512);
+```
 
-原有路径使用 tiling key 0 和 1。等级 3 增加偏移 2。
+后续 kernel 通过相同的 stride 访问 workspace。
+
+因此这个修改让下面三者保持一致：
+
+- host 计算的 workspace 大小
+- kernel 使用的 workspace stride
+- 等级 3 的 compact workspace 布局
+
+如果 host 和 kernel 的对齐方式不同，可能产生越界访问或读取错误位置的数据。
+
+## 9. 为什么要增加 tiling key
+
+原有 key：
+
+```cpp
+MPMD_TILING_KEY = 0;
+ORIGINAL_TILING_KEY = 1;
+```
+
+等级 3 增加偏移：
+
+```cpp
+INVARIANT_KEY_OFFSET = 2;
+```
+
+最终设置：
 
 ```cpp
 context_->SetTilingKey(
     tilingKey_ + (batchInvariant_ ? INVARIANT_KEY_OFFSET : 0));
 ```
 
-对应关系如下。
+映射关系如下：
 
 | 原路径 | 等级 3 路径 |
 | --- | --- |
 | MPMD key 0 | invariant MPMD key 2 |
 | Original key 1 | invariant Original key 3 |
 
-kernel 侧可以通过独立 key 选择确定性模板。默认路径保持原有 key 和原有行为。
+这样 kernel 侧可以通过不同 tiling key 选择不同模板实例。默认路径继续使用 key 0 和 key 1，等级 3 使用 key 2 和 key 3。
 
-## op_host 侧的作用
+## 10. `op_host` 修改解决了什么
 
-op_host 侧完成四项工作。
+`op_host` 侧完成四项工作：
 
-1. 识别 deterministic level 3
-2. 固定 K 分块数量和边界
-3. 生成与确定性 kernel 匹配的行 tile 和 workspace 参数
+1. 读取 deterministic level 3
+2. 固定等级 3 的 K 分区数量
+3. 生成与等级 3 kernel 匹配的 M、行 tile 和 workspace 参数
 4. 将等级 3 请求分发到独立 tiling key
 
-op_host 决定计算如何分块。op_kernel 按照这些分块执行固定的累加和归约。两侧配合后，batch 变化不会改变等级 3 的 K 归约结构。
+它解决的是每次 batch 变化时 host 生成的计算分块不稳定问题。
+
+最终的固定归约顺序还需要 `op_kernel` 侧配合完成。`op_host` 负责决定分块方式，`op_kernel` 负责按照固定方式执行归约。
