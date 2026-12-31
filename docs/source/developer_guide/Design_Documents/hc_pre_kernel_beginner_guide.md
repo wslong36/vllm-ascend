@@ -1,4 +1,6 @@
-可以。这个文件最适合拆成四个问题来理解。
+# hc_pre_m_k_split_core.h 代码讲解
+
+本文按四个问题理解 `hc_pre_m_k_split_core.h` 的实现。
 
 ## 先看总流程
 
