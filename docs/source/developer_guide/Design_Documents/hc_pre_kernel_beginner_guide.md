@@ -41,7 +41,7 @@
 
 这部分说明了 kernel 最终要生成哪些结果。后面的 AIC/AIV 代码负责高效地计算这些结果，level 3 的改动只约束计算布局和归约顺序，不改变这套算法目标。
 
-## 2. 一次计算中 AIV、AIC 和 workspace 如何协作
+## 3. 一次计算中 AIV、AIC 和 workspace 如何协作
 
 `hc_pre` 使用两个阶段。第一阶段准备输入并计算矩阵乘法。第二阶段读取 workspace 并完成向量处理。
 
@@ -56,7 +56,7 @@
 
 `CrossCoreWaitFlag` 和 `CrossCoreSetFlag` 解决的是“数据什么时候可以被下一个阶段读取”。它们本身不决定浮点数相加的顺序。batch 一致性还需要固定 M/K task 的分配、workspace 地址和归约树。
 
-## 3. `hc_pre.cpp` 做了什么
+## 4. `hc_pre.cpp` 做了什么
 
 ### 3.1 用一个模板函数统一四个入口
 
@@ -97,7 +97,7 @@ level 3 使用新增的 key：
 
 这样做的好处是默认 key 的行为不变。调用方只需要设置 deterministic level，kernel 就会选择对应的模板实例。
 
-## 4. `hc_pre_m_k_split_core.h` 如何分配 M/K task
+## 5. `hc_pre_m_k_split_core.h` 如何分配 M/K task
 
 ### 4.1 默认路径
 
@@ -126,7 +126,7 @@ kBlkDimIdx = task % cubeBlockDimK;
 
 level 3 的关键点是把 task 编号、M 分块、K 分块和 partial result 的写入位置固定关联起来。batch 变化可以改变 M 方向需要多少块，但不会改变 K slice 的编号规则。
 
-## 5. workspace 布局为什么必须同步修改
+## 6. workspace 布局为什么必须同步修改
 
 `hc_pre_m_k_split_core.h` 中的 `mmOuterInnerSize_` 是一行 partial result 的 stride。PR3B 将 level 3 的 stride 改为 Cube block 对齐：
 
@@ -149,7 +149,7 @@ host 侧、AIC 写入侧和 AIV 读取侧必须使用同一个 stride。以下�
 
 如果 AIC 按 32 个 float 写入，而 AIV 按 128 个 float 计算地址，AIV 读到的就不是 AIC 刚写入的那一行。这个问题属于地址布局错误，和浮点归约顺序是两个独立问题。
 
-## 6. partial result 为什么需要固定归约树
+## 7. partial result 为什么需要固定归约树
 
 一个 K 分区只计算完整结果的一部分。假设四个 K slice 产生 `p0`、`p1`、`p2`、`p3`，最终结果需要把它们相加。
 
@@ -178,7 +178,7 @@ Add(output, output, rowBrcbLocal0, ...);
 
 这段修改固定了四个 K partial 的加法树。它不会改变数学目标，只是让浮点加法的执行顺序稳定。
 
-## 7. `hc_pre_cube_compute.h` 做了什么
+## 8. `hc_pre_cube_compute.h` 做了什么
 
 ### 7.1 把 `enableSquareSum` 改为 `batchInvariant`
 
@@ -222,7 +222,7 @@ if constexpr (batchInvariant) {
 
 默认路径仍然按原来的 K tile 和 HF32 开关执行。
 
-## 8. 从代码到结果的完整链路
+## 9. 从代码到结果的完整链路
 
 可以把一次 level 3 调用理解成下面的链路：
 
@@ -234,7 +234,7 @@ if constexpr (batchInvariant) {
 6. `ReduceCompactRows()` 按固定的二层归约树合并四份 partial result。
 7. 后续向量阶段计算 `post`、`comb_frag`、`pre` 和最终的 `y`。
 
-## 9. 为什么这能解决 batch 一致性问题
+## 10. 为什么这能解决 batch 一致性问题
 
 batch 一致性要求同一条输入在不同 batch 形状下得到一致结果。原来的问题来自三类变化：
 
@@ -252,6 +252,6 @@ level 3 现在分别处理了这三类变化：
 
 因此，level 3 的重点是固定“partial 写到哪里”和“partial 按什么顺序相加”。默认 level 0、1、2 继续沿用原来的性能优先路径。
 
-## 10. 一句话记忆
+## 11. 一句话记忆
 
 `hc_pre` 的 AIC 负责产生 partial result，AIV 负责合并和后处理。PR3B 让 level 3 下的 task 网格、workspace stride、inner K tile 和归约树保持可预测，从而让 batch 改变时同一行输入不会因为执行布局变化而得到不同结果。
